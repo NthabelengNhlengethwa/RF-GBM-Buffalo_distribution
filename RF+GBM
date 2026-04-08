@@ -1,0 +1,278 @@
+library(corrplot)
+library(car)
+library(usdm)
+library(gbm)
+#############################Load predictors##################################
+bio_stack    <- terra::rast("Kruger_Bio_30s.tif")
+#soil_layer   <- terra::rast("Kruger_Soil_30s.tif")
+plant_layer  <- terra::rast("Kruger_Plant_Richness_Final.tif")
+
+plot(plant_layer, colNA = 'red')
+
+
+# first Bioclim layer as the template for all other predictor variables
+template <- bio_stack[[1]]
+
+# Resample Soil (Nearest Neighbor for Categorical data)
+soil_aligned <- terra::resample(soil_layer, template, method = "near")
+
+# Resample Plant Richness (Bilinear for Continuous data)
+plant_aligned <- terra::resample(plant_layer, template, method = "bilinear")
+
+# Combine into one  Stack
+predictors_final <- c(bio_stack, plant_aligned)
+# Clean up the layer names for your model
+#names(predictors_final)[20] <- "Soil_Type"
+names(predictors_final)[20] <- "Plant_Richness"
+# Final Visual Check
+terra::plot(predictors_final[[c(1, 12, 20)]], 
+            main = c("Bio 1 (Temp)", "Bio 12 (Rain)", "Plant Richness"),
+            col = terrain.colors(100),
+            axes = FALSE)
+
+terra::plot(predictors_final[[c( 20)]], 
+            main = c( "Plant Richness"),
+            col = terrain.colors(100),
+            axes = FALSE)
+
+summary(predictors_final)
+# Force all layers to have the exact same NA pattern based on Bioclim
+predictors_final <- terra::mask(predictors_final, predictors_final[[1]])
+
+# Check summary again - the NA counts should now be identical for all layers
+summary(predictors_final[[c( "Plant_Richness", "wc2.1_30s_bio_1")]])
+#Create a common mask layer
+common_mask <- terra::app(predictors_final, fun = sum)
+
+# Apply this common mask back to stack
+predictors_final <- terra::mask(predictors_final, common_mask)
+
+# Verify the NA counts - they should now be identical
+summary(predictors_final[[c( "Plant_Richness", "wc2.1_30s_bio_1")]])
+
+#############################Load buffalo data####################################
+
+#load buffalo data
+buffalo <- terra::vect("data/SANParks_data/SANParks data - 12032026/MegaHerbivore_census_2017.shp")  
+
+#Get the raw herd totals and clean NAs
+resp <- buffalo$Herd_Total
+resp[is.na(resp)] <- 0 
+
+#Match buffalo data to raster cells
+buffalo_cells <- terra::extract(predictors_final[[1]], buffalo, cells = TRUE)
+buffalo_cells$resp <- resp
+
+#AGGREGATE: Sum the buffalo in each cell 
+agg <- aggregate(resp ~ cell, data = buffalo_cells, sum)
+
+#extract coordinates for the center of those cells
+coords_unique <- terra::xyFromCell(predictors_final, agg$cell)
+coords_unique_df <- as.data.frame(coords_unique)
+names(coords_unique_df) <- c("Long","Lat")
+
+#Final Count Vector 
+resp_final_counts <- agg$resp
+#extract environmental values for the aggregated points
+env_for_model <- terra::extract(predictors_final, coords_unique_df)
+
+#Combine into a clean training dataframe and remove the 'ID' column that terra::extract creates
+train_df <- cbind(abundance = resp_final_counts, env_for_model[,-1])
+train_df <- na.omit(train_df)
+
+
+#convert to data frame
+train_df <- as.data.frame(train_df)
+
+summary(train_df)
+#changing abundance to count
+names(train_df)[1] <- "count"
+
+#Remove the ID column if terra::extract added one 
+train_df <- train_df[, !names(train_df) %in% c("ID", "id")]
+
+#Final check for any remaining NAs
+train_df <- na.omit(train_df)
+
+#####################################################################
+
+# Calculate correlation matrix 
+cor_matrix <- cor(train_df[, -1], method = "pearson")
+
+#Plot the Heatmap
+corrplot(cor_matrix, 
+         method = "color", 
+         type = "upper", 
+         addCoef.col = "black", 
+         tl.col = "black", 
+         number.cex = 0.7,
+         title = "Predictor Correlation Matrix",
+         mar = c(0,0,1,0))
+
+
+
+#Fit linear model to calculate VIF
+vif_model <- lm(count ~ ., data = train_df)
+#Check VIF scores
+vif_values <- vif(vif_model) #there are alias coefficients
+#print(vif_values)
+# Find which variables have perfect correlation
+alias_info <- alias(vif_model)
+print(alias_info)
+
+#Any variable with "NA" in the estimate column is an alias
+summary(vif_model)
+#Barplot of VIFs
+barplot(vif_values, main = "VIF Values", horiz = TRUE, col = "steelblue", las = 1)
+abline(v = 10, col = "red", lty = 2) # Threshold line at 10
+
+#Calculate correlation
+cor_matrix <- cor(train_df[, -1], use = "complete.obs")
+
+#Find pairs with correlation > 0.9
+high_cor <- which(abs(cor_matrix) > 0.9 & abs(cor_matrix) < 1, arr.ind = TRUE)
+print(cor_matrix[high_cor])
+
+#Isolate the predictors 
+predictors_only <- train_df[, -1]
+
+#Run the correlation-based exclusion with a 0.9 threshold
+collinear_drop <- vifcor(predictors_only, th = 0.9)
+
+print(collinear_drop)
+
+#Create the clean training set using only the 'kept' variables
+kept_vars <- collinear_drop@results$Variables
+train_df_clean <- train_df[, c("count", kept_vars)]
+
+# Check how many variables are left
+ncol(train_df_clean) - 1
+
+
+#rf_abundance_clean <- randomForest(
+#  count ~ ., 
+#  data = train_df_clean, 
+#  importance = TRUE, 
+#  ntree = 1000,
+#  nodesize = 5
+#) 
+#skewed data
+# Create a log-transformed count
+train_df_clean_log <- train_df_clean
+train_df_clean_log$log_count <- log1p(train_df_clean_log$count)
+#Define response and predictors
+y <- train_df_clean_log$log_count
+x <- train_df_clean_log[, !names(train_df_clean) %in% c("count", "log_count")]
+
+#Train the model 
+rf_final <- randomForest(x = x, y = y, 
+                         importance = TRUE, 
+                         ntree = 1000, 
+                         nodesize = 5)
+
+# Check Importance 
+varImpPlot(rf_final)
+
+#Convert raster to data frame and keep coordinates
+values_df <- as.data.frame(predictors_final, xy = TRUE, na.rm = TRUE)
+
+# Match names exactly to the training 'x'
+pred_data <- values_df[, names(x)]
+
+#Predict on the log scale
+rf_log_preds <- predict(rf_final, newdata = pred_data)
+
+#Back-transform to actual Buffalo counts
+rf_real_preds <- exp(rf_log_preds) - 1
+
+#Reconstruct the Raster
+rf_map <- predictors_final[[1]]
+values(rf_map) <- NA
+cells <- cellFromXY(rf_map, values_df[, 1:2])
+rf_map[cells] <- rf_real_preds
+
+#Re-run the Random Forest on the Log Scale
+rf_log <- randomForest(
+  log_count ~ . - count, 
+  data = train_df_clean_log, 
+  importance = TRUE, 
+  ntree = 1000,
+  nodesize = 5
+)
+
+#Check the % Var explained
+print(rf_log)
+
+#See the % Var explained
+#print(rf_abundance_clean)
+
+#Convert raster to data frame (excluding NAs)
+values_df <- as.data.frame(predictors_final, xy = TRUE, na.rm = TRUE)
+
+#Predict using the  'predict' function, exclude 'x' and 'y' (cols 1:2) so only predictors are passed
+#rf_values <- predict(rf_log, values_df[, -c(1,2)])
+rf_log_preds <- predict(rf_final, newdata = values_df[, names(x)])
+
+
+
+#Back-transform
+rf_values_real <- exp(rf_log_preds) - 1
+
+#Create a new raster from these values
+pred_rf_final <- predictors_final[[1]]
+values(pred_rf_final) <- NA 
+cells <- cellFromXY(pred_rf_final, values_df[, 1:2])
+pred_rf_final[cells] <- rf_values_real
+
+#Plot the result 
+plot(pred_rf_final, col = rev(magma(100)), main = "RF Predicted Abundance")
+
+#See the new variable importance
+varImpPlot(rf_log, main = "Top Drivers of Buffalo Abundance (Cleaned)")
+
+
+
+
+#Fit the GBM
+gbm_abundance <- gbm(
+  count ~ ., 
+  data = train_df_clean, 
+  distribution = "poisson", 
+  n.trees = 1000, 
+  interaction.depth = 3, 
+  shrinkage = 0.01,   
+  cv.folds = 5,       
+  n.cores = NULL      
+)
+
+#Find the optimal number of trees
+best_iter <- gbm.perf(gbm_abundance, method = "cv")
+
+# Check Variable Influence (Relative Importance)
+summary(gbm_abundance, n.trees = best_iter)
+# Get the deviance at the optimal iteration (645)
+preds_link <- predict(gbm_abundance, train_df_clean, n.trees = 645, type = "link")
+y <- train_df_clean$count
+
+
+#Generate predictions from both models
+#pred_rf_log <- terra::predict(predictors_final, rf_log, na.rm = TRUE)
+pred_gbm <- terra::predict(predictors_final, gbm_abundance, n.trees = best_iter, type = "response")
+
+#Adjust the threshold (e.g., < 0.1) based on your model's lowest prediction
+gbm_map_masked <- pred_gbm
+gbm_map_masked[gbm_map_masked < 0.1] <- NA 
+#mask to kruger national park
+PAs <- read_sf("data/SAPAD_OR_2024_Q3/")
+Kruger <- PAs[grep("Kruger National", PAs$CUR_NME), ]
+Kruger_vect <- terra::vect(Kruger)
+gbm_map_clean <- terra::mask(pred_gbm, Kruger_vect)
+
+
+#Plot them side-by-side
+par(mfrow = c(1, 2))
+
+plot(pred_rf_final, main = "RF Predicted Abundance", col = terrain.colors(100))
+plot(gbm_map_clean, main = "GBM Predicted Abundance", col = terrain.colors(200))
+
+par(mfrow = c(1, 1)) 
